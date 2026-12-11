@@ -3,6 +3,11 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Stable error code returned when a channel does not support a requested
+/// message primitive. Hosts can branch on this code without parsing the
+/// human summary.
+pub const UNSUPPORTED_CAPABILITY_CODE: &str = "a4mc_capability_unsupported";
+
 /// One bounded, sanitized failure.
 ///
 /// `code` is a stable `snake_case` identifier a host can branch on.
@@ -21,6 +26,24 @@ impl ChannelError {
             code: code.into(),
             message: message.into(),
         }
+    }
+
+    /// Construct the deterministic unsupported-capability failure for one
+    /// channel and primitive. The error remains bounded and carries no
+    /// platform response material.
+    pub fn unsupported_capability(channel: impl AsRef<str>, capability: impl AsRef<str>) -> Self {
+        Self::new(
+            UNSUPPORTED_CAPABILITY_CODE,
+            format!(
+                "{} does not support {}",
+                channel.as_ref(),
+                capability.as_ref()
+            ),
+        )
+    }
+
+    pub fn is_unsupported_capability(&self) -> bool {
+        self.code == UNSUPPORTED_CAPABILITY_CODE
     }
 }
 

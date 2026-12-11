@@ -308,12 +308,15 @@ pub fn validate_bot_token(token: &str) -> Result<(), TelegramApiError> {
     Ok(())
 }
 
-/// Resolve the bot token through the host-installed custody port and
+/// Resolve the bot token through the explicitly supplied custody port and
 /// build the live transport. The crate never reads keychains, files or
-/// environment for the token itself.
-pub fn live_transport(api_root: Option<&str>) -> Result<LiveBotTransport> {
-    let port = a4mc::custody::require().map_err(|error| anyhow!(error.to_string()))?;
-    let token = port
+/// environment for the token itself, and no process-wide custody registry
+/// exists.
+pub fn live_transport(
+    custody: &dyn a4mc::CustodyPort,
+    api_root: Option<&str>,
+) -> Result<LiveBotTransport> {
+    let token = custody
         .channel_token(&crate::channel_id())
         .map_err(|error| anyhow!(error.to_string()))?
         .ok_or_else(|| anyhow!("a4mc_telegram_token_missing"))?;
@@ -662,9 +665,9 @@ mod tests {
 
     #[test]
     fn http_error_never_leaks_token_or_body() {
-        let fixture_ref = ["synthetic", "telegram", "credential"].join("-");
         let body = "{\"description\":\"leak-CANARY_BODY-leak\"}";
         let (port, handle) = serve_once(500, "application/json", body);
+        let fixture_ref = format!("fixture-{port}");
         let transport =
             LiveBotTransport::new(&fixture_ref, Some(&format!("http://127.0.0.1:{port}")));
         let error = transport.get_updates(0, 1).unwrap_err();
@@ -679,7 +682,10 @@ mod tests {
     fn api_failure_description_is_not_forwarded() {
         let body = "{\"ok\":false,\"description\":\"CANARY_BODY description\"}";
         let (port, handle) = serve_once(200, "application/json", body);
-        let transport = LiveBotTransport::new("token", Some(&format!("http://127.0.0.1:{port}")));
+        let transport = LiveBotTransport::new(
+            format!("fixture-{port}"),
+            Some(&format!("http://127.0.0.1:{port}")),
+        );
         let error = transport.get_updates(0, 1).unwrap_err();
         handle.join().unwrap();
         assert_eq!(error.code, "a4mc_telegram_api_failed");
@@ -690,7 +696,10 @@ mod tests {
     fn invalid_json_error_is_sanitized() {
         let body = "CANARY_BODY not json";
         let (port, handle) = serve_once(200, "application/json", body);
-        let transport = LiveBotTransport::new("token", Some(&format!("http://127.0.0.1:{port}")));
+        let transport = LiveBotTransport::new(
+            format!("fixture-{port}"),
+            Some(&format!("http://127.0.0.1:{port}")),
+        );
         let error = transport.get_updates(0, 1).unwrap_err();
         handle.join().unwrap();
         assert_eq!(error.code, "a4mc_telegram_json_invalid");

@@ -1,9 +1,10 @@
 //! Conversation lane port.
 //!
 //! A channel answers turns by asking the composing host for lane work.
-//! The adapter never links host internals; the host registers its four
-//! answers once per process, and without them every lane call fails
-//! closed.
+//! The adapter never links host internals; the host passes its four
+//! answers explicitly to each channel instance. There is no process-wide
+//! lane registry, so two channels in one process may use different lane
+//! configurations without interfering with each other.
 //!
 //! Answer payloads are normalized JSON. `scan_targets` returns the
 //! channel-admissible agent candidates the host verified (`candidates`
@@ -13,60 +14,44 @@
 
 use crate::error::ChannelError;
 use serde_json::Value;
-use std::sync::RwLock;
+use std::sync::Arc;
+
+/// Verified agent discovery for channel admission.
+pub type ScanTargets = Arc<dyn Fn() -> Result<Value, ChannelError> + Send + Sync>;
+/// A lane operation parameterized by one normalized JSON value.
+pub type LaneOperation = Arc<dyn Fn(&Value) -> Result<Value, ChannelError> + Send + Sync>;
+/// A named lane operation parameterized by one normalized JSON value.
+pub type LaneDispatch = Arc<dyn Fn(&str, &Value) -> Result<Value, ChannelError> + Send + Sync>;
 
 /// Host answers for the conversation lane operations a channel needs.
-#[derive(Clone, Copy)]
+///
+/// The port is cheap to clone: clones share the same explicitly supplied
+/// answers. Closures may capture instance-scoped host state, but the
+/// contract itself installs and owns no global state.
+#[derive(Clone)]
 pub struct LanePort {
     /// Verified agent discovery for channel admission.
-    pub scan_targets: fn() -> Result<Value, ChannelError>,
+    pub scan_targets: ScanTargets,
     /// Conversation list for a bound agent.
-    pub conversation_list: fn(&Value) -> Result<Value, ChannelError>,
+    pub conversation_list: LaneOperation,
     /// Open or resume one conversation session.
-    pub open_or_resume: fn(&Value) -> Result<Value, ChannelError>,
+    pub open_or_resume: LaneOperation,
     /// Dispatch a named lane operation (send, cancel, cleanup, ...).
-    pub dispatch: fn(&str, &Value) -> Result<Value, ChannelError>,
+    pub dispatch: LaneDispatch,
 }
 
-static LANE: RwLock<Option<LanePort>> = RwLock::new(None);
-
-/// Install this host's lane answers. One composition owns the port per
-/// process; reinstalling the same answers is accepted so repeated
-/// startup is harmless.
-pub fn install(port: LanePort) -> Result<(), &'static str> {
-    let mut guard = LANE.write().map_err(|_| "a4mc_lane_port_lock_failed")?;
-    match guard.as_ref() {
-        Some(installed) if same_answers(installed, &port) => return Ok(()),
-        Some(_) => return Err("a4mc_lane_port_already_installed"),
-        None => {}
+impl LanePort {
+    pub fn new(
+        scan_targets: impl Fn() -> Result<Value, ChannelError> + Send + Sync + 'static,
+        conversation_list: impl Fn(&Value) -> Result<Value, ChannelError> + Send + Sync + 'static,
+        open_or_resume: impl Fn(&Value) -> Result<Value, ChannelError> + Send + Sync + 'static,
+        dispatch: impl Fn(&str, &Value) -> Result<Value, ChannelError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            scan_targets: Arc::new(scan_targets),
+            conversation_list: Arc::new(conversation_list),
+            open_or_resume: Arc::new(open_or_resume),
+            dispatch: Arc::new(dispatch),
+        }
     }
-    *guard = Some(port);
-    Ok(())
-}
-
-fn same_answers(left: &LanePort, right: &LanePort) -> bool {
-    std::ptr::fn_addr_eq(left.scan_targets, right.scan_targets)
-        && std::ptr::fn_addr_eq(left.conversation_list, right.conversation_list)
-        && std::ptr::fn_addr_eq(left.open_or_resume, right.open_or_resume)
-        && std::ptr::fn_addr_eq(left.dispatch, right.dispatch)
-}
-
-pub fn installed() -> bool {
-    LANE.read().map(|guard| guard.is_some()).unwrap_or(false)
-}
-
-/// Drop the installed port. Used by tests that need to prove the
-/// fail-closed path; production composition installs once per process.
-pub fn clear() {
-    if let Ok(mut guard) = LANE.write() {
-        *guard = None;
-    }
-}
-
-/// Consume the installed port; fails closed when nothing is installed.
-pub fn require() -> Result<LanePort, ChannelError> {
-    LANE.read()
-        .ok()
-        .and_then(|guard| *guard)
-        .ok_or_else(|| ChannelError::new("a4mc_lane_port_unavailable", "lane port not installed"))
 }

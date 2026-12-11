@@ -1,9 +1,9 @@
 # Integration modes
 
 Two ways to consume this workspace, one contract. A composing host
-embeds `a4mc` plus one `a4mc-<channel>` dialect per platform, installs
-the `CustodyPort` and `LanePort` once per process and runs the channel;
-a new platform lands by implementing the dialect side of the same
+embeds `a4mc` plus one `a4mc-<channel>` dialect per platform, passes its
+`CustodyPort` and `LanePort` explicitly to each channel instance and runs
+the channel. A new platform lands by implementing the dialect side of the same
 contract. There is no sidecar — the channel loops and the custody they
 draw on belong to the host process.
 
@@ -11,19 +11,16 @@ draw on belong to the host process.
 
 ```toml
 [dependencies]
-a4mc = "0.1"
-a4mc-telegram = "0.1"
+a4mc = "0.2"
+a4mc-telegram = "0.2"
 ```
 
 ```rust
-// Installed once per process; without them lane and custody calls fail
-// closed.
-a4mc::custody::install(custody_port)?;   // the host's token answer
-a4mc::lane::install(lane_port)?;         // verified agents, sessions, turns
-
-let transport = a4mc_telegram::live_transport(None)?;      // token via the custody port
+// Passed explicitly; there is no process-wide port registry. Different
+// channel instances may receive different port implementations.
+let transport = a4mc_telegram::live_transport(custody_port.as_ref(), None)?;
 let store = a4mc_telegram::BindingStore::open_in(&state_dir)?;
-a4mc_telegram::run_channel_loop(transport, store, RuntimeConfig::default())?;
+a4mc_telegram::run_channel_loop(transport, store, lane_port, RuntimeConfig::default())?;
 ```
 
 The adapter owns the platform's receive mechanism and send surface —
@@ -42,7 +39,10 @@ the platform allows, and publish a `ChannelDescriptor` through
 `ChannelAdapter::descriptor` that reports each `UpdateKind` and
 `SendFeature` as `native`, `adapted` or `unsupported`. A dialect
 depends on `a4mc` and on no sibling dialect; it resolves tokens only
-through the `CustodyPort`. `a4mc-telegram` is the reference dialect.
+through the explicitly passed `CustodyPort` and implements the
+`ChannelAdapter` send/receive primitives, returning
+`a4mc_capability_unsupported` for primitives it does not support.
+`a4mc-telegram` is the reference dialect.
 
 ## Skills
 

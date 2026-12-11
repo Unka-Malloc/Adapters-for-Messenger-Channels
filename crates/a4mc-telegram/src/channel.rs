@@ -8,10 +8,11 @@
 //! observed receipt when it completes; a repeat send joins the in-flight
 //! attempt or replays the receipt instead of double-posting.
 
+use crate::lower::lower_event;
 use crate::transport::BotTransport;
 use a4mc::{
     ChannelAdapter, ChannelDescriptor, ChannelError, ChannelId, ExternalMessageId, LaneMechanism,
-    OutboundMessage, SendFeature, SendReceipt, Support, UpdateKind,
+    OutboundMessage, ReceiveBatch, ReceiveRequest, SendFeature, SendReceipt, Support, UpdateKind,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -206,13 +207,53 @@ impl<T: BotTransport> ChannelAdapter for TelegramChannel<T> {
     fn descriptor(&self) -> ChannelDescriptor {
         descriptor()
     }
+
+    fn send(&self, outbound: &OutboundMessage) -> Result<SendReceipt, ChannelError> {
+        TelegramChannel::send(self, outbound)
+    }
+
+    /// Receive one batch through Telegram's native `getUpdates` polling
+    /// primitive. The opaque contract cursor is the next Telegram offset
+    /// rendered as text; malformed cursors are rejected rather than
+    /// silently restarting the stream.
+    fn receive(&self, request: &ReceiveRequest) -> Result<ReceiveBatch, ChannelError> {
+        let offset = match request.cursor.as_deref() {
+            None => 0,
+            Some(cursor) => cursor.parse::<i64>().map_err(|_| {
+                ChannelError::new(
+                    "a4mc_telegram_receive_cursor_invalid",
+                    "receive cursor is not a Telegram update offset",
+                )
+            })?,
+        };
+        if offset < 0 {
+            return Err(ChannelError::new(
+                "a4mc_telegram_receive_cursor_invalid",
+                "receive cursor must be non-negative; a negative Telegram offset discards earlier updates",
+            ));
+        }
+        let updates = self
+            .transport
+            .get_updates(offset, request.timeout_secs)
+            .map_err(ChannelError::from)?;
+        let next_cursor = updates
+            .iter()
+            .map(|update| update.update_id + 1)
+            .max()
+            .map(|cursor| cursor.to_string());
+        let events = updates.iter().map(lower_event).collect();
+        Ok(ReceiveBatch {
+            events,
+            next_cursor,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport::{BotIdentity, MockBotTransport, TelegramApiError, Update};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -362,5 +403,113 @@ mod tests {
                 .code,
             "a4mc_telegram_chat_id_invalid"
         );
+    }
+
+    #[test]
+    fn unsupported_mutation_primitives_return_structured_errors() {
+        let (channel, transport) = channel();
+        let edit_error =
+            ChannelAdapter::edit_message(&channel, &a4mc::MessageEdit::new("42", "1", "edited"))
+                .unwrap_err();
+        assert_eq!(edit_error.code, a4mc::UNSUPPORTED_CAPABILITY_CODE);
+        assert!(edit_error.is_unsupported_capability());
+        assert!(edit_error.message.contains("telegram"));
+        assert!(edit_error.message.contains("message_edit"));
+
+        let delete_error =
+            ChannelAdapter::delete_message(&channel, &a4mc::MessageDelete::new("42", "1"))
+                .unwrap_err();
+        assert_eq!(delete_error.code, a4mc::UNSUPPORTED_CAPABILITY_CODE);
+        assert!(delete_error.message.contains("message_delete"));
+        assert!(transport.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn receive_lowers_a_batch_and_advances_the_cursor() {
+        let (channel, transport) = channel();
+        transport.updates.lock().unwrap().push(Update {
+            update_id: 10,
+            message: None,
+        });
+        let batch = ChannelAdapter::receive(&channel, &ReceiveRequest::new(None, 0)).unwrap();
+        assert_eq!(batch.next_cursor.as_deref(), Some("11"));
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].channel.as_str(), "telegram");
+        assert_eq!(
+            batch.events[0].update,
+            a4mc::InboundUpdate::Unsupported {
+                raw_kind: "unmapped_update".into()
+            }
+        );
+        assert_eq!(transport.observed_offsets.lock().unwrap().as_slice(), [0]);
+    }
+
+    #[test]
+    fn malformed_receive_cursor_is_rejected() {
+        let (channel, _transport) = channel();
+        let error = ChannelAdapter::receive(
+            &channel,
+            &ReceiveRequest::new(Some("not-a-cursor".into()), 0),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "a4mc_telegram_receive_cursor_invalid");
+    }
+
+    #[test]
+    fn negative_receive_cursor_is_rejected_before_polling() {
+        let (channel, transport) = channel();
+        let error = ChannelAdapter::receive(&channel, &ReceiveRequest::new(Some("-1".into()), 0))
+            .unwrap_err();
+        assert_eq!(error.code, "a4mc_telegram_receive_cursor_invalid");
+        assert!(error.message.contains("non-negative"));
+        assert!(transport.observed_offsets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parallel_adapter_instances_with_different_configuration_do_not_interfere() {
+        let transport_a = Arc::new(MockBotTransport {
+            next_message_id: Arc::new(AtomicI64::new(100)),
+            ..MockBotTransport::default()
+        });
+        let transport_b = Arc::new(MockBotTransport {
+            next_message_id: Arc::new(AtomicI64::new(200)),
+            ..MockBotTransport::default()
+        });
+        transport_a.updates.lock().unwrap().push(Update {
+            update_id: 10,
+            message: None,
+        });
+        transport_b.updates.lock().unwrap().push(Update {
+            update_id: 20,
+            message: None,
+        });
+        let channel_a = Arc::new(TelegramChannel::new(Arc::clone(&transport_a)));
+        let channel_b = Arc::new(TelegramChannel::new(Arc::clone(&transport_b)));
+
+        let send_a = {
+            let channel = Arc::clone(&channel_a);
+            thread::spawn(move || channel.send(&OutboundMessage::new("42", "alpha", "shared-key")))
+        };
+        let send_b = {
+            let channel = Arc::clone(&channel_b);
+            thread::spawn(move || channel.send(&OutboundMessage::new("42", "beta", "shared-key")))
+        };
+        let receipt_a = send_a.join().unwrap().unwrap();
+        let receipt_b = send_b.join().unwrap().unwrap();
+        assert_eq!(receipt_a.message_ids[0].as_str(), "100");
+        assert_eq!(receipt_b.message_ids[0].as_str(), "200");
+        assert_eq!(transport_a.sent.lock().unwrap()[0].1, "alpha");
+        assert_eq!(transport_b.sent.lock().unwrap()[0].1, "beta");
+        assert_eq!(transport_a.sent.lock().unwrap().len(), 1);
+        assert_eq!(transport_b.sent.lock().unwrap().len(), 1);
+
+        let batch_a =
+            ChannelAdapter::receive(channel_a.as_ref(), &ReceiveRequest::new(None, 0)).unwrap();
+        let batch_b =
+            ChannelAdapter::receive(channel_b.as_ref(), &ReceiveRequest::new(None, 0)).unwrap();
+        assert_eq!(batch_a.next_cursor.as_deref(), Some("11"));
+        assert_eq!(batch_b.next_cursor.as_deref(), Some("21"));
+        assert_eq!(transport_a.observed_offsets.lock().unwrap().as_slice(), [0]);
+        assert_eq!(transport_b.observed_offsets.lock().unwrap().as_slice(), [0]);
     }
 }

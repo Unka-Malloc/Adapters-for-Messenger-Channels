@@ -1,6 +1,6 @@
 //! External channel identity.
 //!
-//! These types name what a messenger *platform* asserts about its own
+//! These types name what a messaging *platform* asserts about its own
 //! users, chats and messages. They never assert a host principal: a
 //! [`ChannelUser`] is "who Telegram says sent this", nothing more.
 //! Mapping channel identity to host principals — pairing approval,

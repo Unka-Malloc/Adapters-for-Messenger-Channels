@@ -1,4 +1,4 @@
-//! a4mc-telegram — the Telegram dialect of the A4MC channel contract.
+//! a4mc-telegram — the Telegram dialect of the Adapters for Message Channels contract.
 //!
 //! This crate lowers Telegram onto [`a4mc`]:
 //!
@@ -14,10 +14,10 @@
 //!   UX: per-chat pairing/agent/session bindings, the slash-command
 //!   surface, and the bounded fair scheduler that runs the channel loop;
 //! * [`bridge`] — turns reach local agent work only through the
-//!   host-installed `a4mc::lane` port.
+//!   explicitly passed `a4mc::LanePort`.
 //!
 //! Bot-token custody stays in the host: [`transport::live_transport`]
-//! resolves the token through the `a4mc::custody` port — the crate never
+//! resolves the token through an explicitly passed `a4mc::CustodyPort` — the crate never
 //! reads keychains, files or environment for it, and secret bytes never
 //! appear in serialized or debug forms.
 
