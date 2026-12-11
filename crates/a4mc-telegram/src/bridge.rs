@@ -1,13 +1,13 @@
 //! Bridge Telegram turns into the local conversation lane.
 //!
-//! The composing host installs lane access through `a4mc::lane`;
-//! without it the channel fails closed instead of reaching for host
-//! internals. The port's answer shape is the lane contract:
+//! The composing host passes lane access explicitly through
+//! [`a4mc::LanePort`]; the channel never reaches for host internals or a
+//! process-wide registry. The port's answer shape is the lane contract:
 //! `scan_targets` returns `{candidates: [...]}`, `conversation_list`
 //! returns `{sessions: [...]}`, `open_or_resume` and `dispatch` return
 //! the opened session and turn result.
 
-use a4mc::lane;
+use a4mc::LanePort;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::mpsc;
@@ -37,13 +37,6 @@ impl std::fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
-/// The composing host installs conversation access; without it the channel
-/// fails closed instead of reaching for host internals.
-fn lane_port() -> Result<lane::LanePort, BridgeError> {
-    lane::require()
-        .map_err(|error| BridgeError::new("a4mc_telegram_lane_unavailable", error.to_string()))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSummary {
     pub id: String,
@@ -57,8 +50,8 @@ pub struct SessionSummary {
     pub title: String,
 }
 
-pub fn list_agents() -> Result<Vec<AgentSummary>, BridgeError> {
-    let scanned = (lane_port()?.scan_targets)()
+pub fn list_agents(lane: &LanePort) -> Result<Vec<AgentSummary>, BridgeError> {
+    let scanned = (lane.scan_targets.as_ref())()
         .map_err(|error| BridgeError::new("a4mc_telegram_targets_failed", error.to_string()))?;
     let mut agents = Vec::new();
     if let Some(items) = scanned.get("candidates").and_then(Value::as_array) {
@@ -121,8 +114,8 @@ fn agent_summary_if_channel_admissible(item: &Value) -> Option<AgentSummary> {
     })
 }
 
-pub fn list_sessions(agent_id: &str) -> Result<Vec<SessionSummary>, BridgeError> {
-    let listed = (lane_port()?.conversation_list)(&json!({
+pub fn list_sessions(lane: &LanePort, agent_id: &str) -> Result<Vec<SessionSummary>, BridgeError> {
+    let listed = (lane.conversation_list.as_ref())(&json!({
         "agent": agent_id,
         "scanMode": "browse",
         "limit": 20,
@@ -154,12 +147,16 @@ pub fn list_sessions(agent_id: &str) -> Result<Vec<SessionSummary>, BridgeError>
     Ok(sessions)
 }
 
-pub fn open_session(agent_id: &str, session_id: Option<&str>) -> Result<String, BridgeError> {
+pub fn open_session(
+    lane: &LanePort,
+    agent_id: &str,
+    session_id: Option<&str>,
+) -> Result<String, BridgeError> {
     let mut params = json!({ "agent": agent_id });
     if let Some(session_id) = session_id.filter(|value| !value.is_empty()) {
         params["sessionId"] = json!(session_id);
     }
-    let opened = (lane_port()?.open_or_resume)(&params)
+    let opened = (lane.open_or_resume.as_ref())(&params)
         .map_err(|error| BridgeError::new("a4mc_telegram_open_failed", error.to_string()))?;
     let resolved = opened
         .get("sessionId")
@@ -178,6 +175,7 @@ pub fn open_session(agent_id: &str, session_id: Option<&str>) -> Result<String, 
 /// deadline is forwarded as `timeoutMs` so a cooperative lane bounds
 /// itself before the hard cutoff.
 pub fn send_turn(
+    lane: LanePort,
     agent_id: &str,
     session_id: Option<&str>,
     text: &str,
@@ -191,12 +189,11 @@ pub fn send_turn(
     if let Some(session_id) = session_id.filter(|value| !value.is_empty()) {
         params["sessionId"] = json!(session_id);
     }
-    let port = lane_port()?;
     let (done_tx, done_rx) = mpsc::channel();
     thread::Builder::new()
         .name("a4mc-telegram-turn".into())
         .spawn(move || {
-            let _ = done_tx.send((port.dispatch)("send", &params));
+            let _ = done_tx.send((lane.dispatch.as_ref())("send", &params));
         })
         .map_err(|_| BridgeError::new("a4mc_telegram_send_failed", "turn worker spawn failed"))?;
     let result = match done_rx.recv_timeout(deadline) {
@@ -318,8 +315,8 @@ fn truncate(value: &str, max: usize) -> String {
     }
 }
 
-pub fn ensure_known_agent(agent_id: &str) -> Result<(), BridgeError> {
-    let agents = list_agents()?;
+pub fn ensure_known_agent(lane: &LanePort, agent_id: &str) -> Result<(), BridgeError> {
+    let agents = list_agents(lane)?;
     if agents.iter().any(|agent| agent.id == agent_id) {
         return Ok(());
     }

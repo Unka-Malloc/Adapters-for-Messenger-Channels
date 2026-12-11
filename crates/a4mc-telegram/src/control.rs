@@ -89,7 +89,7 @@ fn non_empty(value: &str) -> Option<String> {
 /// any composing host can ship the same surface.
 pub fn help_text(bot_username: &str) -> String {
     format!(
-        "A4MC Telegram Channel\n\
+        "Adapters for Message Channels — Telegram\n\
          Bot: @{bot_username}\n\n\
          Access\n\
          /start — request a pairing code\n\

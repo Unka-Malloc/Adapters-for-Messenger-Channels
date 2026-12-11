@@ -331,17 +331,15 @@ fn read_document(path: &Path) -> Result<BindingDocument> {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
     use std::thread;
     use std::time::Instant;
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
 
     fn temp_store<F: FnOnce(BindingStore)>(body: F) {
         let root = std::env::temp_dir().join(format!(
             "a4mc-tg-bind-{}-{}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
+            OsRng.next_u64()
         ));
         let _ = std::fs::create_dir_all(&root);
         let store = BindingStore::open_in(&root).unwrap();
@@ -440,7 +438,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "a4mc-tg-bind-{}-{}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
+            OsRng.next_u64()
         ));
         let _ = std::fs::create_dir_all(&root);
         let path = root.join(STATE_FILE);

@@ -39,6 +39,36 @@ pub struct ChannelEvent {
     pub update: InboundUpdate,
 }
 
+/// One bounded receive request. `cursor` is the opaque position returned
+/// by a previous [`ReceiveBatch`]; `timeout_secs` is passed to the
+/// platform's native receive mechanism when it supports waiting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiveRequest {
+    pub cursor: Option<String>,
+    pub timeout_secs: u64,
+}
+
+impl ReceiveRequest {
+    pub fn new(cursor: Option<String>, timeout_secs: u64) -> Self {
+        Self {
+            cursor,
+            timeout_secs,
+        }
+    }
+}
+
+/// One lowered receive batch. `next_cursor` is present only when the
+/// platform cursor advanced; when it is absent the caller keeps its prior
+/// cursor. Unsupported receive modes fail with a structured error rather
+/// than returning an empty batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiveBatch {
+    pub events: Vec<ChannelEvent>,
+    pub next_cursor: Option<String>,
+}
+
 /// The normalized content classification of one inbound message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

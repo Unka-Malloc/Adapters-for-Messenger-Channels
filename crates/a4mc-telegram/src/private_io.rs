@@ -6,10 +6,10 @@
 //! control remains the composing host's responsibility.
 
 use anyhow::{Result, anyhow};
+use rand_core::{OsRng, RngCore};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -77,33 +77,25 @@ fn private_options() -> OpenOptions {
 }
 
 fn temp_sibling(path: &Path) -> PathBuf {
-    // pid alone collides for concurrent writes inside one process; the
-    // counter keeps each in-flight temp file distinct.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // pid alone collides for concurrent writes inside one process; a random
+    // suffix keeps each in-flight temp file distinct without process-global state.
     let mut name = path
         .file_name()
         .map(|value| value.to_os_string())
         .unwrap_or_else(|| "state.tmp".into());
-    name.push(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
+    name.push(format!(".{}.{}.tmp", std::process::id(), OsRng.next_u64()));
     path.with_file_name(name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
 
     fn temp_root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "a4mc-tg-io-{}-{}-{tag}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
+            OsRng.next_u64()
         ));
         fs::create_dir_all(&root).unwrap();
         root

@@ -1,17 +1,17 @@
 [package]
 name = "a4mc-telegram"
-description = "A4MC Telegram dialect: Bot API transport, getUpdates polling loop, inbound lowering onto the a4mc channel contract, per-chat pairing/binding store, slash-command surface, normalized outbound sends with idempotency dedupe."
+description = "Adapters for Message Channels Telegram dialect: Bot API transport, getUpdates polling loop, inbound lowering onto the a4mc channel contract, per-chat pairing/binding store, slash-command surface, normalized outbound sends with idempotency dedupe."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
-version = "0.1.0"
+version = "0.2.0"
 
 # The dialect owns the Telegram side of the boundary only. Bot-token
-# custody resolves through the host-installed `a4mc::custody` port — the
+# custody resolves through an explicitly passed `a4mc::CustodyPort` — the
 # crate never reads keychains, files or environment for the token — and
-# local agent work runs through the host-installed `a4mc::lane` port.
+# local agent work runs through an explicitly passed `a4mc::LanePort`.
 [dependencies]
 a4mc.workspace = true
 anyhow.workspace = true

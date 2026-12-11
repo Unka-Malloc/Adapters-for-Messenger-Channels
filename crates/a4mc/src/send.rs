@@ -69,6 +69,95 @@ impl OutboundMessage {
     }
 }
 
+/// One request to edit the text of a previously sent channel message.
+/// Adapters that cannot edit sent messages reject the primitive with
+/// [`crate::error::UNSUPPORTED_CAPABILITY_CODE`], never silently succeed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageEdit {
+    pub chat_id: ExternalChatId,
+    pub message_id: ExternalMessageId,
+    pub text: String,
+}
+
+impl MessageEdit {
+    pub fn new(
+        chat_id: impl Into<ExternalChatId>,
+        message_id: impl Into<ExternalMessageId>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            chat_id: chat_id.into(),
+            message_id: message_id.into(),
+            text: text.into(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ChannelError> {
+        if self.chat_id.as_str().trim().is_empty() {
+            return Err(ChannelError::new(
+                "a4mc_edit_chat_invalid",
+                "message edit has no chat id",
+            ));
+        }
+        if self.message_id.as_str().trim().is_empty() {
+            return Err(ChannelError::new(
+                "a4mc_edit_message_invalid",
+                "message edit has no message id",
+            ));
+        }
+        if self.text.trim().is_empty() {
+            return Err(ChannelError::new(
+                "a4mc_edit_text_empty",
+                "message edit has no text",
+            ));
+        }
+        if self.text.chars().count() > MAX_OUTBOUND_TEXT_CHARS {
+            return Err(ChannelError::new(
+                "a4mc_edit_text_too_large",
+                "message edit text exceeded bound",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One request to delete a previously sent channel message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageDelete {
+    pub chat_id: ExternalChatId,
+    pub message_id: ExternalMessageId,
+}
+
+impl MessageDelete {
+    pub fn new(
+        chat_id: impl Into<ExternalChatId>,
+        message_id: impl Into<ExternalMessageId>,
+    ) -> Self {
+        Self {
+            chat_id: chat_id.into(),
+            message_id: message_id.into(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ChannelError> {
+        if self.chat_id.as_str().trim().is_empty() {
+            return Err(ChannelError::new(
+                "a4mc_delete_chat_invalid",
+                "message delete has no chat id",
+            ));
+        }
+        if self.message_id.as_str().trim().is_empty() {
+            return Err(ChannelError::new(
+                "a4mc_delete_message_invalid",
+                "message delete has no message id",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The delivery receipt of one accepted send. A rejected send is an
 /// error, not a receipt: `send` returns `Err(ChannelError)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

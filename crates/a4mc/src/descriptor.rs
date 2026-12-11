@@ -4,8 +4,11 @@
 //! the contract defines carries an explicit [`Support`] level so a host
 //! can reason about coverage instead of guessing from failures.
 
+use crate::error::ChannelError;
 use crate::identity::ChannelId;
 use crate::mechanism::LaneMechanism;
+use crate::send::{MessageDelete, MessageEdit, OutboundMessage, SendReceipt};
+use crate::update::{ReceiveBatch, ReceiveRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -87,11 +90,43 @@ impl ChannelDescriptor {
     }
 }
 
-/// The normalized surface every channel adapter exposes. The host
-/// collects descriptors to learn coverage before composing channels;
-/// sends themselves flow through each dialect's own typed entry points.
+/// The normalized primitive surface every channel adapter exposes.
+///
+/// `send` is the required outbound primitive. `receive`, edit and delete
+/// are optional primitives: an adapter that does not support one inherits
+/// the default implementation, which deterministically returns
+/// [`crate::error::UNSUPPORTED_CAPABILITY_CODE`]. No primitive may be
+/// silently dropped or reported successful when nothing happened.
 pub trait ChannelAdapter: Send + Sync {
     /// The adapter's declared capability report — complete over the
     /// contract vocabulary, honest about gaps.
     fn descriptor(&self) -> ChannelDescriptor;
+
+    /// Send one normalized outbound message.
+    fn send(&self, outbound: &OutboundMessage) -> Result<SendReceipt, ChannelError>;
+
+    /// Receive one batch of normalized updates through the adapter's
+    /// supported receive path.
+    fn receive(&self, _request: &ReceiveRequest) -> Result<ReceiveBatch, ChannelError> {
+        Err(ChannelError::unsupported_capability(
+            self.descriptor().channel.as_str(),
+            "receive",
+        ))
+    }
+
+    /// Edit one previously sent message.
+    fn edit_message(&self, _edit: &MessageEdit) -> Result<(), ChannelError> {
+        Err(ChannelError::unsupported_capability(
+            self.descriptor().channel.as_str(),
+            "message_edit",
+        ))
+    }
+
+    /// Delete one previously sent message.
+    fn delete_message(&self, _delete: &MessageDelete) -> Result<(), ChannelError> {
+        Err(ChannelError::unsupported_capability(
+            self.descriptor().channel.as_str(),
+            "message_delete",
+        ))
+    }
 }

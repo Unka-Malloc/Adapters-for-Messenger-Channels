@@ -20,6 +20,7 @@ use crate::binding::{BindingStore, ChatBinding, PairingRecord};
 use crate::control::{
     ControlCommand, ControlOutcome, commands_text, help_text, parse_control_command,
 };
+use a4mc::LanePort;
 use anyhow::{Result, anyhow};
 use rand_core::{OsRng, RngCore};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -239,6 +240,7 @@ where
 pub fn run_channel_loop<T: BotTransport + 'static>(
     transport: T,
     store: BindingStore,
+    lane: LanePort,
     config: RuntimeConfig,
 ) -> Result<BotIdentity> {
     let transport = Arc::new(transport);
@@ -269,11 +271,13 @@ pub fn run_channel_loop<T: BotTransport + 'static>(
     let processor_transport = Arc::clone(&transport);
     let processor_store = Arc::clone(&store);
     let processor_identity = identity.clone();
+    let processor_lane = lane.clone();
     let turn_deadline = config.turn_deadline;
     let processor = move |chat_id: i64, message: InboundMessage| match handle_inbound(
         &*processor_transport,
         &processor_store,
         &processor_identity,
+        &processor_lane,
         &message,
         turn_deadline,
     ) {
@@ -422,6 +426,7 @@ fn handle_inbound<T: BotTransport>(
     transport: &T,
     store: &Mutex<BindingStore>,
     identity: &BotIdentity,
+    lane: &LanePort,
     message: &InboundMessage,
     turn_deadline: Duration,
 ) -> Result<()> {
@@ -431,14 +436,14 @@ fn handle_inbound<T: BotTransport>(
     }
     match parse_control_command(&message.control_text()) {
         ControlOutcome::Command(command) => {
-            handle_command(transport, store, identity, message, command)
+            handle_command(transport, store, identity, lane, message, command)
         }
         ControlOutcome::OrdinaryText(_) => {
             let body = message.agent_text();
             if body.trim().is_empty() {
                 return Ok(());
             }
-            handle_ordinary(transport, store, message, &body, turn_deadline)
+            handle_ordinary(transport, store, lane, message, &body, turn_deadline)
         }
     }
 }
@@ -454,6 +459,7 @@ fn handle_command<T: BotTransport>(
     transport: &T,
     store: &Mutex<BindingStore>,
     identity: &BotIdentity,
+    lane: &LanePort,
     message: &InboundMessage,
     command: ControlCommand,
 ) -> Result<()> {
@@ -499,14 +505,14 @@ fn handle_command<T: BotTransport>(
         }
         ControlCommand::Agent { agent_id: None } => {
             require_paired(store, message)?;
-            let agents = list_agents().map_err(|error| anyhow!(error.to_string()))?;
+            let agents = list_agents(lane).map_err(|error| anyhow!(error.to_string()))?;
             send_reply(transport, message, &format_agent_list(&agents))?;
         }
         ControlCommand::Agent {
             agent_id: Some(agent_id),
         } => {
             require_paired(store, message)?;
-            ensure_known_agent(&agent_id).map_err(|error| anyhow!(error.to_string()))?;
+            ensure_known_agent(lane, &agent_id).map_err(|error| anyhow!(error.to_string()))?;
             let binding = store_set_agent(store, message.chat_id, Some(agent_id.clone()))?;
             send_reply(
                 transport,
@@ -520,7 +526,8 @@ fn handle_command<T: BotTransport>(
         ControlCommand::Session { selector: None } => {
             require_paired(store, message)?;
             let agent_id = require_agent(store, message.chat_id)?;
-            let sessions = list_sessions(&agent_id).map_err(|error| anyhow!(error.to_string()))?;
+            let sessions =
+                list_sessions(lane, &agent_id).map_err(|error| anyhow!(error.to_string()))?;
             send_reply(transport, message, &format_session_list(&sessions))?;
         }
         ControlCommand::Session {
@@ -528,10 +535,11 @@ fn handle_command<T: BotTransport>(
         } => {
             require_paired(store, message)?;
             let agent_id = require_agent(store, message.chat_id)?;
-            let sessions = list_sessions(&agent_id).map_err(|error| anyhow!(error.to_string()))?;
+            let sessions =
+                list_sessions(lane, &agent_id).map_err(|error| anyhow!(error.to_string()))?;
             let selected = resolve_session_selector(&sessions, &selector)
                 .map_err(|error| anyhow!(error.to_string()))?;
-            let opened = open_session(&agent_id, Some(&selected.id))
+            let opened = open_session(lane, &agent_id, Some(&selected.id))
                 .map_err(|error| anyhow!(error.to_string()))?;
             let session_id = if opened.is_empty() {
                 selected.id.clone()
@@ -545,7 +553,7 @@ fn handle_command<T: BotTransport>(
             require_paired(store, message)?;
             let agent_id = require_agent(store, message.chat_id)?;
             let opened =
-                open_session(&agent_id, None).map_err(|error| anyhow!(error.to_string()))?;
+                open_session(lane, &agent_id, None).map_err(|error| anyhow!(error.to_string()))?;
             store_set_session(
                 store,
                 message.chat_id,
@@ -616,6 +624,7 @@ fn handle_pair_request<T: BotTransport>(
 fn handle_ordinary<T: BotTransport>(
     transport: &T,
     store: &Mutex<BindingStore>,
+    lane: &LanePort,
     message: &InboundMessage,
     text: &str,
     turn_deadline: Duration,
@@ -645,6 +654,7 @@ fn handle_ordinary<T: BotTransport>(
         return Ok(());
     };
     let (reply, next_session) = send_turn(
+        lane.clone(),
         &agent_id,
         binding.session_id.as_deref(),
         text,
@@ -784,10 +794,8 @@ mod tests {
     use super::*;
     use crate::inbound::InboundKind;
     use crate::transport::{MockBotTransport, TelegramApiError, Update};
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
 
     /// Turn deadline for handler tests: generous so only the dedicated
     /// timeout test ever trips it.
@@ -800,7 +808,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "a4mc-tg-rt-{}-{}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
+            OsRng.next_u64()
         ));
         let _ = std::fs::create_dir_all(&root);
         root
@@ -839,10 +847,9 @@ mod tests {
         }
     }
 
-    /// The composing host owns conversation access; tests install deterministic
-    /// lane answers so the channel admission path stays exercised.
-    fn install_synthetic_lane() {
-        use a4mc::lane::{self, LanePort};
+    /// The composing host owns conversation access; tests pass deterministic
+    /// lane answers explicitly so parallel channel instances cannot interfere.
+    fn synthetic_lane() -> LanePort {
         use serde_json::json;
         fn scan_targets() -> Result<serde_json::Value, a4mc::ChannelError> {
             Ok(json!({"candidates": [{
@@ -859,18 +866,13 @@ mod tests {
             let _ = params;
             Ok(json!({"sessions": []}))
         }
-        let _ = lane::install(LanePort {
-            scan_targets,
-            conversation_list: empty,
-            open_or_resume: empty,
-            dispatch: |operation, params| {
-                if params.get("text").and_then(|value| value.as_str()) == Some(BLOCKING_TURN_TEXT) {
-                    thread::sleep(Duration::from_secs(30));
-                }
-                let _ = operation;
-                Ok(json!({"ok": true, "output": "synthetic", "sessionId": "synthetic"}))
-            },
-        });
+        LanePort::new(scan_targets, empty, empty, |operation, params| {
+            if params.get("text").and_then(|value| value.as_str()) == Some(BLOCKING_TURN_TEXT) {
+                thread::sleep(Duration::from_secs(30));
+            }
+            let _ = operation;
+            Ok(json!({"ok": true, "output": "synthetic", "sessionId": "synthetic"}))
+        })
     }
 
     fn wait_until<F: Fn() -> bool>(condition: F, timeout: Duration) {
@@ -883,7 +885,6 @@ mod tests {
 
     #[test]
     fn start_issues_pairing_and_approve_enables_agent_command() {
-        install_synthetic_lane();
         let root = temp_root();
         let store = BindingStore::open_in(&root).unwrap();
         let store = Mutex::new(store);
@@ -897,6 +898,7 @@ mod tests {
             &transport,
             &store,
             &BotIdentity::default(),
+            &synthetic_lane(),
             &message,
             TEST_DEADLINE,
         )
@@ -908,6 +910,7 @@ mod tests {
             &transport,
             &store,
             &BotIdentity::default(),
+            &synthetic_lane(),
             &list,
             TEST_DEADLINE,
         )
@@ -942,6 +945,7 @@ mod tests {
             &transport,
             &store,
             &identity,
+            &synthetic_lane(),
             &text_message(42, 42, Some("alice"), "/whoami", 1),
             TEST_DEADLINE,
         )
@@ -950,6 +954,7 @@ mod tests {
             &transport,
             &store,
             &identity,
+            &synthetic_lane(),
             &text_message(42, 42, Some("alice"), "/start", 2),
             TEST_DEADLINE,
         )
@@ -960,6 +965,7 @@ mod tests {
             &transport,
             &store,
             &identity,
+            &synthetic_lane(),
             &text_message(42, 42, Some("alice"), "/unpair", 3),
             TEST_DEADLINE,
         )
@@ -1005,6 +1011,7 @@ mod tests {
             &transport,
             &store,
             &BotIdentity::default(),
+            &synthetic_lane(),
             &message,
             TEST_DEADLINE,
         )
@@ -1051,7 +1058,9 @@ mod tests {
             })),
             ..RuntimeConfig::default()
         };
-        let handle = thread::spawn(move || run_channel_loop(transport, store, config).unwrap());
+        let handle = thread::spawn(move || {
+            run_channel_loop(transport, store, synthetic_lane(), config).unwrap()
+        });
         wait_until(|| sent.lock().unwrap().len() == 3, Duration::from_secs(10));
         wait_until(
             || {
@@ -1079,7 +1088,7 @@ mod tests {
         assert!(
             messages
                 .iter()
-                .any(|(chat, text)| *chat == 7 && text.contains("Telegram Channel"))
+                .any(|(chat, text)| *chat == 7 && text.contains("Adapters for Message Channels"))
         );
         let offsets = observed_offsets.lock().unwrap();
         assert!(
@@ -1258,7 +1267,7 @@ mod tests {
         // Returning at all is the regression proof: before the shutdown
         // path raised `stop`, the join below parked workers on the wake
         // condvar forever and this call never returned.
-        let error = run_channel_loop(transport, store, config).unwrap_err();
+        let error = run_channel_loop(transport, store, synthetic_lane(), config).unwrap_err();
         assert!(
             error.to_string().contains("a4mc_telegram_conflict"),
             "unexpected error: {error}"
@@ -1269,7 +1278,6 @@ mod tests {
 
     #[test]
     fn restart_resumes_the_persisted_poll_cursor() {
-        install_synthetic_lane();
         let root = temp_root();
         let sent = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
         {
@@ -1294,7 +1302,9 @@ mod tests {
                 stop: Arc::clone(&stop),
                 ..RuntimeConfig::default()
             };
-            let handle = thread::spawn(move || run_channel_loop(transport, store, config).unwrap());
+            let handle = thread::spawn(move || {
+                run_channel_loop(transport, store, synthetic_lane(), config).unwrap()
+            });
             wait_until(|| sent.lock().unwrap().len() == 2, Duration::from_secs(10));
             stop.store(true, Ordering::SeqCst);
             handle.join().unwrap();
@@ -1330,7 +1340,9 @@ mod tests {
             stop: Arc::clone(&stop),
             ..RuntimeConfig::default()
         };
-        let handle = thread::spawn(move || run_channel_loop(transport, store, config).unwrap());
+        let handle = thread::spawn(move || {
+            run_channel_loop(transport, store, synthetic_lane(), config).unwrap()
+        });
         wait_until(|| sent.lock().unwrap().len() == 1, Duration::from_secs(10));
         stop.store(true, Ordering::SeqCst);
         handle.join().unwrap();
@@ -1426,7 +1438,7 @@ mod tests {
         };
         // Before the failure budget the loop retried silently forever;
         // now the host sees `a4mc_telegram_poll_failed`.
-        let error = run_channel_loop(transport, store, config).unwrap_err();
+        let error = run_channel_loop(transport, store, synthetic_lane(), config).unwrap_err();
         assert!(
             error.to_string().contains("a4mc_telegram_poll_failed"),
             "unexpected error: {error}"
@@ -1437,7 +1449,6 @@ mod tests {
 
     #[test]
     fn turn_deadline_reports_timeout_instead_of_pinning_the_worker() {
-        install_synthetic_lane();
         let root = temp_root();
         let mut store = BindingStore::open_in(&root).unwrap();
         let pending = store.request_pairing(42, 42, Some("alice".into())).unwrap();
@@ -1449,6 +1460,7 @@ mod tests {
             &transport,
             &store,
             &BotIdentity::default(),
+            &synthetic_lane(),
             &text_message(42, 42, Some("alice"), BLOCKING_TURN_TEXT, 1),
             Duration::from_millis(50),
         )

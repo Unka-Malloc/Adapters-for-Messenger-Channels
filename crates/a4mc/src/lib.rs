@@ -1,27 +1,31 @@
-//! A4MC — the normalized messenger-channel contract.
+//! A4MC — Adapters for Message Channels: the normalized message-channel contract.
 //!
-//! Every `a4mc-<channel>` dialect crate lowers one messenger platform
+//! Every `a4mc-<channel>` dialect crate lowers one messaging platform
 //! onto this vocabulary:
 //!
 //! * [`update`] — inbound updates: message receipt, edit/delete, member
-//!   and reaction events, lowered into one enum;
-//! * [`send`] — outbound sends carrying an idempotency key, and their
-//!   delivery receipts;
+//!   and reaction events, lowered into one enum, plus the receive-batch
+//!   request/response types;
+//! * [`send`] — outbound sends carrying an idempotency key, delivery
+//!   receipts, and message edit/delete primitive requests;
 //! * [`identity`] — external channel identity: who the *platform* says
 //!   a user or chat is. It never asserts a host principal — mapping
 //!   channel identity to host principals is host policy;
 //! * [`mechanism`] / [`descriptor`] — platform receive-mechanism
-//!   classification (poll, webhook, socket) and the per-adapter support
-//!   report. Incomplete support is declared, never claimed;
-//! * [`lane`] — the `LanePort` the composing host installs once per
-//!   process so a channel can reach local agent work;
-//! * [`custody`] — the `CustodyPort` the composing host installs so a
-//!   channel can resolve its bot token. The port only; this crate never
-//!   stores secrets, and secret material never appears in serialized or
-//!   debug forms.
+//!   classification (poll, webhook, socket), the per-adapter support
+//!   report, and the unified `ChannelAdapter` primitive surface.
+//!   Incomplete support is declared and unsupported primitives fail with
+//!   a structured error, never silently;
+//! * [`lane`] — the `LanePort` the composing host passes explicitly so a
+//!   channel instance can reach local agent work;
+//! * [`custody`] — the `CustodyPort` the composing host passes explicitly
+//!   so a channel can resolve its bot token. The port only; this crate
+//!   never stores secrets, and secret material never appears in serialized
+//!   or debug forms.
 //!
-//! The crate is the boundary layer: serde types and ports. No network
-//! code, no custody, no ledgers.
+//! The crate is the boundary layer: serde types and explicitly passed
+//! ports. No network code, no custody, no ledgers, no process-wide port
+//! registry.
 
 pub mod custody;
 pub mod descriptor;
@@ -34,27 +38,30 @@ pub mod update;
 
 pub use custody::{CustodyPort, MAX_SECRET_BYTES, SecretError, SecretToken};
 pub use descriptor::{ChannelAdapter, ChannelDescriptor, SendFeature, Support, UpdateKind};
-pub use error::ChannelError;
+pub use error::{ChannelError, UNSUPPORTED_CAPABILITY_CODE};
 pub use identity::{
     ChannelChat, ChannelId, ChannelUser, ChatKind, ExternalChatId, ExternalMessageId,
     ExternalUserId,
 };
 pub use lane::LanePort;
 pub use mechanism::LaneMechanism;
-pub use send::{MAX_IDEMPOTENCY_KEY_CHARS, MAX_OUTBOUND_TEXT_CHARS, OutboundMessage, SendReceipt};
+pub use send::{
+    MAX_IDEMPOTENCY_KEY_CHARS, MAX_OUTBOUND_TEXT_CHARS, MessageDelete, MessageEdit,
+    OutboundMessage, SendReceipt,
+};
 pub use update::{
     AttachmentRef, ChannelEvent, ContentKind, DeletedMessage, GeoPoint, InboundMessage,
-    InboundUpdate, MemberEvent, ReactionEvent, ReplyRef,
+    InboundUpdate, MemberEvent, ReactionEvent, ReceiveBatch, ReceiveRequest, ReplyRef,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
 
-    /// Port statics are process-wide; serialize port tests behind one lock.
-    static PORT_LOCK: Mutex<()> = Mutex::new(());
+    fn fixture_value(case: &str) -> String {
+        format!("{case}-{}", std::process::id())
+    }
 
     fn sample_message() -> InboundMessage {
         InboundMessage {
@@ -86,6 +93,21 @@ mod tests {
         }
     }
 
+    fn fixture_descriptor() -> ChannelDescriptor {
+        ChannelDescriptor {
+            channel: ChannelId::from("fixture"),
+            receive: [(LaneMechanism::Poll, Support::Native)]
+                .into_iter()
+                .collect(),
+            updates: [(UpdateKind::Message, Support::Native)]
+                .into_iter()
+                .collect(),
+            sends: [(SendFeature::Idempotency, Support::Adapted)]
+                .into_iter()
+                .collect(),
+        }
+    }
+
     #[test]
     fn inbound_update_roundtrips() {
         let update = InboundUpdate::Message(sample_message());
@@ -97,18 +119,7 @@ mod tests {
 
     #[test]
     fn descriptor_reports_unsupported_honestly() {
-        let descriptor = ChannelDescriptor {
-            channel: ChannelId::from("fixture"),
-            receive: [(LaneMechanism::Poll, Support::Native)]
-                .into_iter()
-                .collect(),
-            updates: [(UpdateKind::Message, Support::Native)]
-                .into_iter()
-                .collect(),
-            sends: [(SendFeature::Idempotency, Support::Adapted)]
-                .into_iter()
-                .collect(),
-        };
+        let descriptor = fixture_descriptor();
         assert_eq!(
             descriptor.receive_support(LaneMechanism::Webhook),
             Support::Unsupported
@@ -145,12 +156,23 @@ mod tests {
     }
 
     #[test]
+    fn mutation_requests_validate_their_targets() {
+        MessageEdit::new("7", "11", "edited").validate().unwrap();
+        MessageDelete::new("7", "11").validate().unwrap();
+        assert!(MessageEdit::new("", "11", "edited").validate().is_err());
+        assert!(MessageEdit::new("7", "", "edited").validate().is_err());
+        assert!(MessageEdit::new("7", "11", " ").validate().is_err());
+        assert!(MessageDelete::new("", "11").validate().is_err());
+        assert!(MessageDelete::new("7", "").validate().is_err());
+    }
+
+    #[test]
     fn secret_token_never_shows_bytes() {
-        let value = "fixture-value-not-a-token";
-        let token = SecretToken::try_from_string(value.into()).unwrap();
+        let value = fixture_value("redaction");
+        let token = SecretToken::try_from_string(value.clone()).unwrap();
         let debug = format!("{token:?}");
         assert!(debug.contains("[redacted]"));
-        assert!(!debug.contains(value));
+        assert!(!debug.contains(value.as_str()));
         assert_eq!(token.expose_utf8().unwrap(), value);
         assert!(SecretToken::try_from_bytes(Vec::new()).is_err());
         assert!(SecretToken::try_from_bytes(vec![0u8; MAX_SECRET_BYTES + 1]).is_err());
@@ -159,46 +181,28 @@ mod tests {
     }
 
     #[test]
-    fn lane_port_fails_closed_and_installs_once() {
-        let _guard = PORT_LOCK.lock().unwrap();
-        lane::clear();
-        assert!(!lane::installed());
-        assert_eq!(
-            lane::require().err().unwrap().code,
-            "a4mc_lane_port_unavailable"
-        );
-
+    fn lane_ports_are_explicit_and_instance_scoped() {
         fn scan() -> Result<Value, ChannelError> {
             Ok(json!({"candidates": []}))
         }
         fn empty(_: &Value) -> Result<Value, ChannelError> {
             Ok(json!({}))
         }
-        let port = LanePort {
-            scan_targets: scan,
-            conversation_list: empty,
-            open_or_resume: empty,
-            dispatch: |_, _| Ok(json!({"ok": true})),
+        let make_port = |answer: &'static str| {
+            LanePort::new(scan, empty, empty, move |_, _| {
+                Ok(json!({"answer": answer}))
+            })
         };
-        lane::install(port).unwrap();
-        lane::install(port).unwrap(); // same answers: idempotent
-        assert!(lane::installed());
-        assert!(
-            (lane::require().unwrap().dispatch)("send", &json!({})).unwrap()["ok"]
-                .as_bool()
-                .unwrap()
+        let first = make_port("first");
+        let second = make_port("second");
+        assert_eq!(
+            (first.dispatch.as_ref())("send", &json!({})).unwrap()["answer"],
+            json!("first")
         );
-
-        fn other(_: &Value) -> Result<Value, ChannelError> {
-            Ok(json!({"other": true}))
-        }
-        let different = LanePort {
-            conversation_list: other,
-            ..port
-        };
-        assert!(lane::install(different).is_err());
-        lane::clear();
-        assert!(lane::require().is_err());
+        assert_eq!(
+            (second.dispatch.as_ref())("send", &json!({})).unwrap()["answer"],
+            json!("second")
+        );
     }
 
     struct FixtureCustody {
@@ -215,30 +219,62 @@ mod tests {
     }
 
     #[test]
-    fn custody_port_fails_closed_and_never_serializes_secret() {
-        let _guard = PORT_LOCK.lock().unwrap();
-        custody::clear();
-        assert_eq!(
-            custody::require().err().unwrap().code,
-            "a4mc_custody_port_unavailable"
-        );
-
-        let port: Arc<dyn CustodyPort> = Arc::new(FixtureCustody {
-            token: Some("fixture-custody-value".into()),
-        });
-        custody::install(Arc::clone(&port)).unwrap();
-        custody::install(Arc::clone(&port)).unwrap(); // same port: idempotent
-        let token = custody::require()
-            .unwrap()
+    fn custody_ports_are_explicit_and_instance_scoped() {
+        let value = fixture_value("custody");
+        let first = FixtureCustody {
+            token: Some(value.clone()),
+        };
+        let second = FixtureCustody { token: None };
+        let token = first
             .channel_token(&ChannelId::from("fixture"))
             .unwrap()
             .unwrap();
-        assert_eq!(token.expose_utf8().unwrap(), "fixture-custody-value");
+        assert_eq!(token.expose_utf8().unwrap(), value);
+        assert!(
+            second
+                .channel_token(&ChannelId::from("fixture"))
+                .unwrap()
+                .is_none()
+        );
+    }
 
-        let other: Arc<dyn CustodyPort> = Arc::new(FixtureCustody { token: None });
-        assert!(custody::install(other).is_err());
-        custody::clear();
-        assert!(custody::require().is_err());
+    struct FixtureAdapter;
+    impl ChannelAdapter for FixtureAdapter {
+        fn descriptor(&self) -> ChannelDescriptor {
+            fixture_descriptor()
+        }
+
+        fn send(&self, outbound: &OutboundMessage) -> Result<SendReceipt, ChannelError> {
+            outbound.validate()?;
+            Ok(SendReceipt {
+                idempotency_key: outbound.idempotency_key.clone(),
+                message_ids: vec![ExternalMessageId::from("fixture-message")],
+            })
+        }
+    }
+
+    #[test]
+    fn unsupported_primitives_return_structured_errors() {
+        let adapter = FixtureAdapter;
+        let edit_error = adapter
+            .edit_message(&MessageEdit::new("7", "11", "edited"))
+            .unwrap_err();
+        assert_eq!(edit_error.code, UNSUPPORTED_CAPABILITY_CODE);
+        assert!(edit_error.is_unsupported_capability());
+        assert!(edit_error.message.contains("message_edit"));
+
+        let delete_error = adapter
+            .delete_message(&MessageDelete::new("7", "11"))
+            .unwrap_err();
+        assert_eq!(delete_error.code, UNSUPPORTED_CAPABILITY_CODE);
+        assert!(delete_error.message.contains("message_delete"));
+
+        let receive_error = adapter.receive(&ReceiveRequest::new(None, 0)).unwrap_err();
+        assert_eq!(receive_error.code, UNSUPPORTED_CAPABILITY_CODE);
+        assert!(receive_error.message.contains("receive"));
+
+        let encoded = serde_json::to_value(&edit_error).unwrap();
+        assert_eq!(encoded["code"], json!(UNSUPPORTED_CAPABILITY_CODE));
     }
 
     #[test]

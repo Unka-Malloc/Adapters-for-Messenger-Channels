@@ -8,8 +8,9 @@ Two layers, one boundary rule each way:
   edit/delete, member and reaction events), outbound sends carrying an
   idempotency key, delivery receipts, external channel identity (it never
   asserts a host principal), platform receive-mechanism classification
-  (poll / webhook / socket), and the `LanePort` and `CustodyPort`
-  surfaces the composing host installs once per process. No network
+  (poll / webhook / socket), the unified `ChannelAdapter` send/receive
+  primitive surface, and the `LanePort` and `CustodyPort` surfaces the
+  composing host passes explicitly to each instance. No network
   code, no custody; secrets never appear in serialized or debug forms.
 - `a4mc-<channel>` — one platform dialect each: the platform-native
   receive mechanism, update lowering onto `a4mc`, and outbound send
